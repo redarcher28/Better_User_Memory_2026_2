@@ -32,6 +32,8 @@ except ImportError:
 
 # #region agent log
 import os
+
+
 LOG_PATH = r"d:\桌面\Better_User_Memory_2026_2\.cursor\debug.log"
 def _log_debug(session_id, run_id, hypothesis_id, location, message, data):
     try:
@@ -90,14 +92,31 @@ class ReActAgent:
         self.jcards_db = jcards_db
         self.embed_db = embed_db
         self.max_steps = max_steps
+        # route: 1-1 参数引用 self.history： # 将ReAct过程中的对话缓存起来，便于模型形成思维链
         self.history: List[str] = []
 
-        # 注册三个包装后的工具（单字符串入参，供 ReAct Step 调用）
+        # 注册三个包装后的工具，最后都会存在tool_executor.tools里
+          # 例： self.tools = {
+        #             "search": {
+        #                 "name": "search",
+        #                 "description": "在网络上搜索信息",
+        #                 "func": self.search_web  # ← 存储函数引用
+        #             },
+        #             "calculate": {
+        #                 "name": "calculate",
+        #                 "description": "执行数学计算",
+        #                 "func": self.calculate_expression  # ← 存储函数引用
+        #             }
+        # } 其中"func"键存储的是实际的callable类型
+
+        # route: 0 注册所有要使用的工具
+        # route: 0-1 向工具箱中注册一个新工具_wrap_get_rag_history
         tool_executor.registerTool(
             "GetRAGHistory",
             "从 RAG 中检索与查询相关的历史对话片段。输入为查询字符串（当前问题或关键词）。",
             self._wrap_get_rag_history,
         )
+        # route: 0-2 向工具箱中注册一个新工具_wrap_update_rag
         tool_executor.registerTool(
             "UpdateRAG",
             """
@@ -113,6 +132,7 @@ class ReActAgent:
             """,
             self._wrap_update_rag,
         )
+        # route: 0-3 向工具箱中注册一个新工具_wrap_update_jcards
         tool_executor.registerTool(
             "UpdateJcards",
             """
@@ -128,10 +148,11 @@ class ReActAgent:
             """,
             self._wrap_update_jcards,
         )
-
+    # route: 1-5-1=>2 可以引用的工具之一：返回RAG片段拼接成的字符串， 将这个字符串给observation参数
     def _wrap_get_rag_history(self, tool_input: str) -> str:
         """包装 get_rag_history：tool_input 即 query，返回片段拼接成的字符串。"""
         try:
+            # route: 2-1
             chunks = get_rag_history(
                 query=tool_input.strip(),
                 jcards_db=self.jcards_db,
@@ -144,8 +165,21 @@ class ReActAgent:
         except Exception as e:
             return f"RAG 查询出错: {e}"
 
+    # route: 1-5-2=>3 可引用工具之一：更新 RAG 向量库，返回RAG更新情况作为 Observation 供模型下一轮推理
     def _wrap_update_rag(self, tool_input: str) -> str:
-        """包装 update_rag_vector_store：tool_input 为 JSON，解析后调用；conversation_id/turn_id/speaker/timestamp 由系统在 Add 时自动补全。"""
+        """包装 update_rag_vector_store：解析 JSON 输入并写入/修正 RAG 向量库。
+
+        tool_input 为模型 Step 中 UpdateRAG 的输入，须为合法 JSON。Add 时 conversation_id、
+        turn_id、speaker、timestamp 由本函数自动补全；Correct 时 chunk_ids 必填。
+
+        Args:
+            tool_input: JSON 字符串，含 action（Add/Correct）、concluded_content、
+                chunk_ids（Correct 时必填）、correct_behavior（可选）等。
+
+        Returns:
+            str: 执行结果描述（如 "upserted_ids: [...]" 或 "RAG 向量库已更新"），
+            或错误信息。该字符串作为 Observation 追加到 history，供模型下一轮推理。
+        """
         try:
             data = json.loads(tool_input.strip())
             action = data.get("action")
@@ -176,6 +210,7 @@ class ReActAgent:
                     speaker = "user"
                 if not timestamp:
                     timestamp = datetime.now().isoformat()
+            # route: 3-1
             result = update_rag_vector_store(
                 action=action,
                 concluded_content=concluded_content,
@@ -204,6 +239,7 @@ class ReActAgent:
         except Exception as e:
             return f"UpdateRAG 执行出错: {e}"
 
+    # route: 1-5-3=>4 可引用工具之一：更新jcards库，返回jcards更新情况作为 Observation 供模型下一轮推理
     def _wrap_update_jcards(self, tool_input: str) -> str:
         """包装 update_jcards_database：tool_input 为 JSON，解析后调用；card_content.metadata 由系统在需要时自动补全。"""
         try:
@@ -234,24 +270,31 @@ class ReActAgent:
             return f"UpdateJcards 输入不是合法 JSON: {e}"
         except Exception as e:
             return f"UpdateJcards 执行出错: {e}"
-            
-    def _process_single_turn(
-        self, question: str, history_prefix: Optional[List[str]] = None
-    ) -> Optional[str]:
+
+
+
+
+    # route: 1-1 执行单次推理循环：对当前问题运行 ReAct 步骤直至 Finish 或达到最大步数。
+    def _process_single_turn(self, question: str) -> Optional[str]:
         """
         执行单次推理循环：对当前问题运行 ReAct 步骤直至 Finish 或达到最大步数。
-        若提供 history_prefix，会拼在当前轮之前，用于多轮对话上下文。
-        返回最终答案字符串，或 None（未得到答案/出错/达最大步数）。
+        每轮对话开始时仅包含当前问题，历史信息需通过 RAG 工具检索获取。
+
+        Args:
+            question: 用户当前轮的问题。
+
+        Returns:
+            最终答案字符串，若未得到答案/出错/达最大步数则返回 None。
         """
         # #region agent log
-        _log_debug("debug-session", "run1", "B", "ReAct.py:155", "_process_single_turn() 开始", {"question": question, "max_steps": self.max_steps, "has_history_prefix": history_prefix is not None})
+        _log_debug("debug-session", "run1", "B", "ReAct.py:155", "_process_single_turn() 开始", {"question": question, "max_steps": self.max_steps})
         # #endregion
-        if history_prefix is not None:
-            self.history = list(history_prefix) + [f"用户请求: {question}"]
-        else:
-            self.history = [f"用户请求: {question}"]
+
+        self.history = [f"用户请求: {question}"]
         current_step = 0
 
+
+        # REVIEW: 2. ReAct过程：Thought, Step, Observation
         while current_step < self.max_steps:
             current_step += 1
             print(f"\n--- 第 {current_step} 步 ---")
@@ -259,6 +302,7 @@ class ReActAgent:
             _log_debug("debug-session", "run1", "B", "ReAct.py:167", "进入循环步骤", {"current_step": current_step, "max_steps": self.max_steps})
             # #endregion
 
+            # 将jcards库中的所有jcards放入系统提示词
             try:
                 jcards_list = self.jcards_db.get_Jcards_tostr()
             except Exception:
@@ -268,12 +312,19 @@ class ReActAgent:
                 f"当前 Jcards 列表：\n{jcards_str}\n\n---\n对话历史：\n"
             )
 
+            # REVIEW: 3. base_system_prompt:
+            # 把系统提示词模板中的 {tools} 替换成当前可用工具列表，
+            # 生成最终的 base 系统提示词。
             base_system_prompt = AGENT_SYSTEM_PROMPT.format(
+                # route: 1-1-1 
                 tools=self.tool_executor.getAvailableTools()
             )
+            # 将警示系统中的提示词加入系统提示词
             system_prompt = build_system_prompt_with_warning(
                 question, jcards_list, base_system_prompt
             )
+            # route: 1-1 参数引用
+            # 将ReAct中的思考记录加入context_prefix， 现在其有jcards， 用户请求和思考记录
             prompt = context_prefix + "\n".join(self.history)
 
             messages = [
@@ -283,6 +334,8 @@ class ReActAgent:
             # #region agent log
             _log_debug("debug-session", "run1", "C", "ReAct.py:200", "调用 LLM 前", {"messages_count": len(messages)})
             # #endregion
+
+            # 返回模型的单轮思考结果，可能包含引用的工具
             response_text = self.llm_client.think(messages=messages)
             # #region agent log
             _log_debug("debug-session", "run1", "C", "ReAct.py:201", "LLM 调用后", {"response_text": response_text[:200] if response_text else None, "is_empty": not response_text, "is_none": response_text is None})
@@ -294,7 +347,9 @@ class ReActAgent:
                 # #endregion
                 break
 
+            # 
             self.history.append(response_text)
+            # route: 1-2 
             thought, action = self._parse_output(response_text)
             # #region agent log
             _log_debug("debug-session", "run1", "D", "ReAct.py:206", "解析输出后", {"thought": thought[:100] if thought else None, "action": action, "has_thought": thought is not None, "has_action": action is not None})
@@ -302,11 +357,13 @@ class ReActAgent:
             if thought:
                 print(f"🤔 思考: {thought}")
             else:
-                print("警告：未能解析出有效的 Step，流程终止。")
+                print("警告：未能解析出有效的 Step。")
                 # #region agent log
-                _log_debug("debug-session", "run1", "D", "ReAct.py:210", "没有解析出 thought，提前 break", {})
+                _log_debug("debug-session", "run1", "D", "ReAct.py:210", "没有解析出 thought, 继续循环", {})
                 # #endregion
-                break
+                #FIXME: 不能因为未解析出思考内容就提前终止循环
+                # break
+                continue
             if action is None:
                 self.history.append(
                     "Observation: 未能解析出 Step，请按格式输出 Step: tool_name[tool_input] 或 Finish[答案]。"
@@ -315,15 +372,16 @@ class ReActAgent:
                 _log_debug("debug-session", "run1", "D", "ReAct.py:213", "action 为 None，继续循环", {})
                 # #endregion
                 continue
-
+            # 如果模型决定退出ReAct循环，则输出最终思考结果
             if action.startswith("Finish"):
+                # route: 1-3
                 final_answer = self._parse_action_input(action)
                 print(f"🎉 最终答案: {final_answer}")
                 # #region agent log
                 _log_debug("debug-session", "run1", "F", "ReAct.py:219", "检测到 Finish action，准备返回", {"final_answer": final_answer})
                 # #endregion
                 return final_answer
-
+            # 引用工具
             tool_name, tool_input = self._parse_action(action)
             if not tool_name or tool_input is None:
                 self.history.append("Observation: 无效的 Step 格式，请检查。")
@@ -336,7 +394,10 @@ class ReActAgent:
                 continue
 
             print(f"🎬 行动: {tool_name}[{tool_input}]")
+            # route: 1-4 按 tool_name 获取注册的工具函数（GetRAGHistory/UpdateRAG/UpdateJcards 之一）
             tool_function = self.tool_executor.getTool(tool_name)
+            # route: 1-5 执行工具。tool_function 为解耦调用，实际为 _wrap_get_rag_history / _wrap_update_rag / _wrap_update_jcards 之一；
+            # 返回值类型均为 str，即工具执行结果（RAG 片段、更新确认或错误信息），作为 Observation 供模型下一轮推理。
             observation = (
                 tool_function(tool_input)
                 if tool_function
@@ -351,7 +412,7 @@ class ReActAgent:
         # #endregion
         return None
 
-    # route: 1-1 ReAct架构的主循环（单次调用入口）
+
     def run(self, question: str) -> Optional[str]:
         """单次对话：对一个问题执行 ReAct 并返回最终答案。"""
         # #region agent log
@@ -362,15 +423,14 @@ class ReActAgent:
         _log_debug("debug-session", "run1", "A", "ReAct.py:252", "run() 方法返回", {"result": result, "result_type": type(result).__name__, "is_none": result is None})
         # #endregion
         return result
-
+    # route: 1 启动交互式对话
     def start_interactive_session(self) -> None:
         """启动交互式会话：支持用户多次输入，由用户输入退出命令结束对话。
-        每轮会复用上一轮的对话历史，便于多轮上下文。
+
+        每轮对话独立处理，历史信息需通过 RAG 工具检索获取。
         """
         print("\n=== ReAct Agent 交互式会话 ===")
         print("输入 'quit'、'exit' 或 '再见' 结束对话。\n")
-
-        session_history: List[str] = []
 
         while True:
             try:
@@ -385,41 +445,55 @@ class ReActAgent:
 
             if not user_input:
                 continue
-
-            result = self._process_single_turn(user_input, history_prefix=session_history)
-            session_history = list(self.history)
+            # route: 1-1 处理单轮对话
+            result = self._process_single_turn(user_input)
             if result is not None:
                 print(f"\n🤖 Agent：{result}\n")
             else:
                 print("\n🤖 Agent：（本轮未能得到答案，您可以继续提问。）\n")
 
 
-    # route: 1-1-3 将模型的thought和action从模型输出text中分离出来，返回thought, action
-    # Step 使用多行匹配，避免 Finish[...] 内换行时只截到第一行导致最终答案为空
+    # route: 1-2 函数引用：解析 LLM 输出的 Thought 与 Step 字段
     def _parse_output(self, text: str):
+        """从 LLM 响应文本中解析 Thought 与 Step 字段。
+
+        Args:
+            text: LLM 返回的原始响应文本。
+
+        Returns:
+            tuple[Optional[str], Optional[str]]: (thought, action)。
+
+            - thought (str | None): 模型思考过程的纯文本。由正则 `Thought: (.*)` 提取，
+              例 "用户想了解天气，需要检索历史中的天气相关对话"。未匹配时为 None。
+
+            - action (str | None): 模型决定的下一步动作。由正则 `Step: (.*?)` 提取，有两种格式：
+              - 工具调用：`tool_name[tool_input]`，如 `GetRAGHistory[天气]`、`UpdateRAG[{"action":"Add",...}]`；
+              - 结束回答：`Finish[最终答案]`。
+              未匹配时为 None。
+        """
         thought_match = re.search(r"Thought: (.*)", text)
         action_match = re.search(r"Step: (.*?)(?=\n\s*Thought:|\Z)", text, re.DOTALL)
         thought = thought_match.group(1).strip() if thought_match else None
         action = action_match.group(1).strip() if action_match else None
         return thought, action
 
-    # route: 1-1-5
-    #  输入示例：
-    #  action_text = "Search[OpenAI最新消息]"
-    #  _parse_action 处理后：
-    #  返回("Search", "OpenAI最新消息")
+
     def _parse_action(self, action_text: str):
         match = re.match(r"(\w+)\[(.*)\]", action_text)
         return (match.group(1), match.group(2)) if match else (None, None)
 
-    # route: 1-1-4
-    #  用户问："中国的首都是哪里？"
-    #  Agent思考：
-    #  1.我需要找到中国的首都
-    #  2.我知道是北京
-    #  3.我应该输出Finish[北京]
-    #  该函数功能为提取Finish后【】里的字符串
+    # route: 1-3 函数引用：从 Finish[答案] 格式中提取最终答案文本
     def _parse_action_input(self, action_text: str):
+        """从 action 字符串中提取 Finish[答案] 的答案部分。
+
+        优先用正则匹配，若失败则回退到字符串截取（处理格式细微差异）。
+
+        Args:
+            action_text: Step 解析得到的 action 字符串，如 "Finish[今天天气晴朗]"。
+
+        Returns:
+            str: 方括号内的答案文本，解析失败时返回空字符串。
+        """
         match = re.match(r"Finish\[(.*)\]", action_text, re.DOTALL)
         if match:
             return match.group(1).strip()
@@ -437,11 +511,11 @@ if __name__ == "__main__":
     import traceback
     try:
         print("[DEBUG] 程序开始执行...")
-        # #region agent log
         _log_debug("debug-session", "run1", "A", "ReAct.py:360", "程序开始执行", {"argv": sys.argv})
         print(f"[DEBUG] 日志已写入: {LOG_PATH}")
         # #endregion
         try:
+            # LLMCompatibleClient 初始化
             llm = LLMCompatibleClient(
                 model="deepseek-chat",
                 apiKey="sk-55950ea43bc44fb58e5379fc9f2c1d2a",
@@ -457,12 +531,15 @@ if __name__ == "__main__":
             # #endregion
             print(f"[ERROR] LLMCompatibleClient 初始化失败: {e}")
             raise
+        # ToolExecutor 初始化，实际工具实现类
         tool_executor = ToolExecutor()
+        # Jcards_db 初始化，jcards的数据库类
         jcards_db = Jcards_db()
+        # Embed_db 初始化，RAG的记忆向量数据库类
         embed_db = Embed_db()
         # #region agent log
         _log_debug("debug-session", "run1", "A", "ReAct.py:373", "所有组件初始化完成，创建 ReActAgent", {})
-        # #endregion
+        # 创建agent，参数为openai模型类，工具类，jcards库类和RAG库类
         agent = ReActAgent(
             llm_client=llm,
             tool_executor=tool_executor,
@@ -473,7 +550,7 @@ if __name__ == "__main__":
         _log_debug("debug-session", "run1", "A", "ReAct.py:381", "ReActAgent 创建成功", {})
         # #endregion
 
-        # 默认进入交互式会话（用户问答环节）；传 --single-run 时只执行一次默认问题后退出
+        # 单次对话逻辑： 默认进入交互式会话（用户问答环节）；传 --single-run 时只执行一次默认问题后退出
         if len(sys.argv) > 1 and sys.argv[1] == "--single-run":
             question = "根据历史对话和 Jcards，简要总结与我相关的重要信息；如需检索更多历史请使用 RAG 查询。"
             # #region agent log
@@ -490,7 +567,11 @@ if __name__ == "__main__":
             else:
                 print("\n⚠️ Agent 未能返回答案")
             print("[DEBUG] 程序执行完成")
+
+
+
         else:
+            # route: 1 进入交互式对话
             agent.start_interactive_session()
             
     except Exception as e:

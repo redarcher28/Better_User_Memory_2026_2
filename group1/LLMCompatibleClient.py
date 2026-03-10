@@ -103,6 +103,7 @@ class LLMCompatibleClient:
 # --- 客户端使用示例 ---
 if __name__ == '__main__':
     try:
+        # 初始化LLM客户端
         llmClient = LLMCompatibleClient(
             model="deepseek-chat",
             apiKey="sk-55950ea43bc44fb58e5379fc9f2c1d2a",
@@ -110,13 +111,16 @@ if __name__ == '__main__':
             timeout=60
         )
 
+        # 示例提示词
         exampleMessages = [
             {"role": "system", "content": "You are a helpful assistant that writes Python code."},
             {"role": "user", "content": "写一个快速排序算法"}
         ]
 
+        # 调用LLM
         print("--- 调用LLM ---")
         responseText = llmClient.think(exampleMessages)
+        # 打印完整模型响应
         if responseText:
             print("\n\n--- 完整模型响应 ---")
             print(responseText)

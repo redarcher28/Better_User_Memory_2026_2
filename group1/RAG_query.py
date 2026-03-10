@@ -90,20 +90,36 @@ class Embed_db:
         将模型返回的内容的json形式给向量库
         """
         pass
-
+    # route: 2-1-1-2-2 根据查询文本和向量召回最相关的top_k个片段
     def query(self, query_text: str, query_embeddings: List[float], top_k: int) -> List[str]:
         """
         根据查询文本和向量召回最相关的top_k个片段
 
         Args:
-            query_text: 用户查询文本
-            query_embeddings: 用户提示词的向量形式
+            query_text: 用户(实际上是LLM模型自己生成的)查询文本
+            query_embeddings: 用户查询文本的向量形式
             top_k: 返回前top_k个召回分数最高的片段
 
         Returns:
             召回片段内容列表
         """
         # 调用向量库的相似性搜索
+        # 参数引用， vector_store为rag_vector_store.py中的 SQLiteVectorStoreService类
+        # route: 2-1-1-2-2-1 => 6
+        # result格式：
+        # {
+        #     "query_text": query_text,
+        #     "top_k": top_k,
+        #     "filters": where,
+        #     "hits": [h.model_dump() for h in hits],
+        # }
+        # h.model_dump(): 将以下数据类转为dict类型
+        #   SearchHit(
+        #             chunk_id=ids[ii],
+        #             score=float(scores[ii]),
+        #             text=texts[ii],
+        #             metadata=metas[ii],
+        #         )
         result = self.vector_store.similarity_search(
             query_text=query_text,
             top_k=top_k,
@@ -116,14 +132,11 @@ class Embed_db:
         return [hit.get("text", "") for hit in hits]
 
 
-
 class RAG_query:
-    """
-    RAG查询类，负责处理用户查询的召回和重排
-    """
+
 
     def __init__(self):
-        """初始化RAG查询类"""
+        """RAG查询类，负责处理用户查询的召回和重排"""
         self.Jcards: List[str] = []  # 从jcards库中获取的jcards，原先为json格式
         self.shuffled_Jcards: List[str] = []  # 根据query筛选后的Jcards
         self.query: str = ""  # 用户提示词
@@ -131,6 +144,7 @@ class RAG_query:
         self.retrieved_chunks: List[str] = []  # retrieve的返回值，是召回的片段内容
         self.reranked_chunks: List[str] = []  # rerank返回的值
 
+    #route: 2-1-1-1 获取所有jcards
     def ask_Jcards(self, jcards_db: Jcards_db) -> None:
         """
         将jcards库中拿到所有jcards，赋值给属性Jcards
@@ -140,7 +154,7 @@ class RAG_query:
         """
         self.Jcards = jcards_db.get_Jcards_tostr()
 
-
+    # route: 2-1-1-2  根据用户提示词和Jcards进行召回，赋值召回的片段内容给retrieved_chunks
     def retrieve(self, query: str, embed_db: Embed_db, top_k: int = 5) -> None:
         """
         根据用户提示词和Jcards召回，赋值召回的片段内容给retrieved_chunks
@@ -155,12 +169,14 @@ class RAG_query:
 
         # 使用Jcards作为上下文进行召回
         # 首先需要将query转换为向量
+        # route: 2-1-1-2-1
         query_embeddings = self._get_query_embeddings(query)
 
         # 调用向量数据库查询（传递 query_text 和 query_embeddings）
+        # route: 2-1-1-2-2
         self.retrieved_chunks = embed_db.query(query, query_embeddings, self.top_k)
 
-
+    # route: 2-1-1-3 重排，赋值重排后选出的前三个最相关的片段给reranked_chunks
     def rerank(self, query: str, retrieved_chunks: List[str], top_k: int = 3) -> None:
         """
         重排，赋值重排后选出的前三个最相关的片段给reranked_chunks
@@ -184,11 +200,11 @@ class RAG_query:
         self.reranked_chunks = [chunk for chunk, _ in scored_chunks][:top_k]
 
 
-
+    # route: 2-1-1 根据模型针对RAG查返回的查询提示词，返回最相关的三个片段
     def return_reranked_chunks(self, query: str, jcards_db: Jcards_db,
                                embed_db: Embed_db) -> List[str]:
         """
-        根据用户提示词，返回最相关的三个片段
+        根据模型针对RAG查返回的查询提示词，返回最相关的三个片段
 
         Args:
             query: 用户查询
@@ -196,21 +212,25 @@ class RAG_query:
             embed_db: 向量数据库实例
 
         Returns:
-            最相关的三个片段列表
+            最相关的三个片段列表    
         """
         self.query = query
 
         # 1. 获取Jcards
+        # route: 2-1-1-1 
         self.ask_Jcards(jcards_db)
 
         # 3. 召回相关片段
+        # route: 2-1-1-2
         self.retrieve(self.query, embed_db, 5)
 
         # 4. 重排召回结果
+        # route: 2-1-1-3
         self.rerank(self.query, self.retrieved_chunks, 3)
 
         return self.reranked_chunks
 
+    # route: 2-1-1-2-1 将查询文本转换为向量表示（使用 group3 的 embed_chunk）
     def _get_query_embeddings(self, query: str) -> List[float]:
         """
         将查询文本转换为向量表示（使用 group3 的 embed_chunk）
@@ -221,6 +241,7 @@ class RAG_query:
         Returns:
             查询向量
         """
+        # route: 2-1-1-2-1-1 => 5 
         return group3_embed_chunk(query)
 
 

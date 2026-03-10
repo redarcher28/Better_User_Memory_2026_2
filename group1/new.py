@@ -1,6 +1,6 @@
 from typing import List
 import re
-import logging
+# import logging
 
 # 高风险关键词库（可根据业务扩展）
 HIGH_RISK_KEYWORDS = {
@@ -125,7 +125,7 @@ def build_system_prompt_with_warning(
     severity = estimate_severity(question, jcards_list)
     warning = get_warning_prompt(severity)
     # TODO: 对warning的内容打印，后续需要删除
-    logging.info(f"warning: {warning}")
+    print(f"warning: {warning}")
     return warning + "\n\n" + base_system_prompt
 
 

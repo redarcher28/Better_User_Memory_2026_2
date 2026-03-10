@@ -4,9 +4,6 @@ from typing import Dict, Any, List, TypedDict
 from datetime import datetime
 import hashlib
 
-import sympy as sp
-import numpy as np
-from scipy import optimize
 
 # 加载 .env 文件中的环境变量
 load_dotenv()
@@ -25,7 +22,7 @@ except ImportError:
 from group3.rag_ingest_incremental import update_rag_vector_store as group3_update_rag_vector_store
 from jcards import get_jcard_service, Jcard, JcardStatus, SourceRef, CardWriteOps, WriteOpType
 
-
+# route: 2-1 引用RAG，返回需要的对话记录的片段。
 def get_rag_history(
     query: str,
     jcards_db: Jcards_db,
@@ -48,10 +45,14 @@ def get_rag_history(
     返回值：
     - List[str]: 包含与 query 最相关的对话记录片段列表（重排后的 top 片段）
     """
+    #
     rag = RAG_query()
+    #route: 2-1-1
     return rag.return_reranked_chunks(query=query, jcards_db=jcards_db, embed_db=embed_db)
 
-
+# route 3-1: group3_update_rag_vector_store的接口函数
+#  返回值：tuple[List[str], List[str], List[str], List[str]]
+#   元组 (upserted_ids, updated_ids, deleted_ids, errors)，供 Agent 判断是否执行成功。
 def update_rag_vector_store(
     action: str,
     concluded_content: str,
@@ -112,6 +113,7 @@ def update_rag_vector_store(
       4. 返回元组 (upserted_ids, updated_ids, deleted_ids, errors)，供 Agent 判断是否执行成功。
     """
     try:
+        # route： 3-1-1 
         result = group3_update_rag_vector_store(
             action=action,
             concluded_content=concluded_content,
@@ -298,85 +300,6 @@ def update_jcards_database(
     return (added_ids, updated_ids, deleted_ids, errors)
 
 
-#
-#
-# def search(query: str) -> str:
-#     """
-#     一个基于SerpApi的实战网页搜索引擎工具。
-#     它会智能地解析搜索结果，优先返回直接答案或知识图谱信息。
-#     """
-#     print(f"🔍 正在执行 [SerpApi] 网页搜索: {query}")
-#     try:
-#         api_key = os.getenv("SERPAPI_API_KEY")
-#         if not api_key:
-#             return "错误：SERPAPI_API_KEY 未在 .env 文件中配置。"
-#
-#         params = {
-#             "engine": "google",
-#             "q": query,
-#             "api_key": api_key,
-#             "gl": "cn",  # 国家代码
-#             "hl": "zh-cn",  # 语言代码
-#         }
-#
-#         client = SerpApiClient(params)
-#         results = client.get_dict()
-#
-#         # 智能解析：优先寻找最直接的答案
-#         if "answer_box_list" in results:
-#             return "\n".join(results["answer_box_list"])
-#         if "answer_box" in results and "answer" in results["answer_box"]:
-#             return results["answer_box"]["answer"]
-#         if "knowledge_graph" in results and "description" in results["knowledge_graph"]:
-#             return results["knowledge_graph"]["description"]
-#         if "organic_results" in results and results["organic_results"]:
-#             # 如果没有直接答案，则返回前三个有机结果的摘要
-#             snippets = [
-#                 f"[{i + 1}] {res.get('title', '')}\n{res.get('snippet', '')}"
-#                 for i, res in enumerate(results["organic_results"][:3])
-#             ]
-#             return "\n\n".join(snippets)
-#
-#         return f"对不起，没有找到关于 '{query}' 的信息。"
-#
-#     except Exception as e:
-#         return f"搜索时发生错误: {e}"
-#
-# # 时间工具
-# # route 1-1-7
-# def get_current_time(timezone: str = "Asia/Shanghai") -> str:
-#     """
-#     一个获取指定时区当前时间的工具。
-#     默认返回中国标准时间（北京时间）。
-#     参数:
-#         timezone: 时区字符串，如 "Asia/Shanghai", "America/New_York", "UTC" 等
-#     返回:
-#         格式化的当前时间字符串，或错误信息
-#     """
-#     print(f"⏰ 正在获取 {timezone} 的当前时间...")
-#     try:
-#         # 获取时区对象
-#         tz = pytz.timezone(timezone)
-#         # 获取当前时间并转换为指定时区
-#         current_time = datetime.now(tz)
-#         # 格式化输出
-#         formatted_time = current_time.strftime("%Y-%m-%d %H:%M:%S %Z")
-#
-#         return f"当前 {timezone} 时间: {formatted_time}"
-#
-#     except pytz.exceptions.UnknownTimeZoneError:
-#         return f"错误：未知的时区 '{timezone}'。请使用如 'Asia/Shanghai' 这样的有效时区标识符。"
-#     except Exception as e:
-#         return f"获取时间时发生错误: {e}"
-#
-# # # 代码执行工具
-# # def codeInterpreter(code: str):
-# #     try:
-# #         local_vars = {}
-# #         exec(code, {"sp": sp, "np": np, "optimize": optimize}, local_vars)
-# #         return local_vars.get("result", None)
-# #     except Exception as e:
-# #         return f"EXECUTION ERROR: {str(e)}"
 
 class ToolExecutor:
     """
@@ -384,9 +307,23 @@ class ToolExecutor:
     """
     def __init__(self):
         # route: 1-1-1 引用参数：可引用的工具函数字典集，格式如下：
-
+         # 例： self.tools = {
+        #             "search": {
+        #                 "name": "search",
+        #                 "description": "在网络上搜索信息",
+        #                 "func": self.search_web  # ← 存储函数引用
+        #             },
+        #             "calculate": {
+        #                 "name": "calculate",
+        #                 "description": "执行数学计算",
+        #                 "func": self.calculate_expression  # ← 存储函数引用
+        #             }
+        # }
         self.tools: Dict[str, Dict[str, Any]] = {}
 
+    # route: 0-1 
+    # route: 0-2 
+    # route: 0-3 
     def registerTool(self, name: str, description: str, func: callable):
         """
         向工具箱中注册一个新工具。
@@ -397,12 +334,12 @@ class ToolExecutor:
         self.tools[name] = {"description": description, "func": func}
         print(f"工具 '{name}' 已注册。")
 
-    # route: 1-1-6 根据名称获取一个工具的执行函数, name: 工具名称， 返回工具函数
+    # route: 1-4 根据工具名称name获取相应的执行函数
     def getTool(self, name: str) -> callable:
         """
         根据名称获取一个工具的执行函数。
         """
-        #Tools的数据类型： Dict[str, Dict[str, Any]]
+        # Tools的数据类型： Dict[str, Dict[str, Any]]
         # 例： self.tools = {
         #             "search": {
         #                 "name": "search",
@@ -416,7 +353,9 @@ class ToolExecutor:
         #             }
         # }
         # name为工具名称，func存储函数引用
+        # get函数：获取键为第一个参数对应的值，否则返回第二个参数
         return self.tools.get(name, {}).get("func")
+
     # route: 1-1-1 获取所有可用工具的格式化描述字符串。
     def getAvailableTools(self) -> str:
         """
@@ -424,34 +363,7 @@ class ToolExecutor:
         """
         return "\n".join([
             f"- {name}: {info['description']}"
+            # route: 1-1-1 引用的参数self.tools
             for name, info in self.tools.items()
         ])
 
-
-# # --- 工具初始化与使用示例 ---
-# if __name__ == '__main__':
-#     # 1. 初始化工具执行器
-#     toolExecutor = ToolExecutor()
-
-#     # 2. 注册工具
-#     search_description = "一个网页搜索引擎。当你需要回答关于时事、事实以及在你的知识库中找不到的信息时，应使用此工具。"
-#     toolExecutor.registerTool("Search", search_description, search)
-#     time_description = "一个获取当前时间的工具。当你需要回答关于时事的问题时，应使用此工具获取最新的时间。"
-#     toolExecutor.registerTool("Time", time_description, get_current_time)
-
-#     # 3. 打印可用的工具
-#     print("\n--- 可用的工具 ---")
-#     print(toolExecutor.getAvailableTools())
-
-#     # 4. 智能体的Action调用，这次我们问一个实时性的问题
-#     print("\n--- 执行 Action: Search['英伟达最新的GPU型号是什么'] ---")
-#     tool_name = "Search"
-#     tool_input = "英伟达最新的GPU型号是什么"
-
-#     tool_function = toolExecutor.getTool(tool_name)
-#     if tool_function:
-#         observation = tool_function(tool_input)
-#         print("--- 观察 (Observation) ---")
-#         print(observation)
-#     else:
-#         print(f"错误：未找到名为 '{tool_name}' 的工具。")

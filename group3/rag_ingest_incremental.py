@@ -289,7 +289,17 @@ class EmbeddingService:
             self._model_name = model_path
             print("Model loaded successfully.", file=sys.stderr)
     
-    @classmethod
+
+    # 这里用 @classmethod 是为了在不先创建实例的情况下，通过类直接调用 get_instance() 获取单例。
+    #      单例的效果
+    #   # 第一次调用：创建实例并加载模型
+    # service1 = EmbeddingService.get_instance()  # 加载模型
+    # # 后续调用：直接返回已有实例，不再加载
+    # service2 = EmbeddingService.get_instance()  # 复用 service1
+    # assert service1 is service2  # 是同一个对象
+
+    # route: 3-1-1-1 获取单例实例
+    @classmethod 
     def get_instance(cls, model_name: str = "shibing624/text2vec-base-chinese") -> 'EmbeddingService':
         """
         获取单例实例（避免重复加载模型）
@@ -304,6 +314,7 @@ class EmbeddingService:
             cls._instance = cls(model_name)
         return cls._instance
     
+    # route: 5-1 将单个查询字符串向量化的实际实现（供记忆查询层调用）
     def embed_chunk(self, query: str) -> List[float]:
         """
         将单个查询字符串向量化（供记忆查询层调用）
@@ -322,7 +333,16 @@ class EmbeddingService:
         if not query or not query.strip():
             raise ValueError("Query cannot be empty")
         
-        # 使用model.encode进行向量化
+        # 使用model.encode进行向量化, 返回embedding: ndarray[_AnyShape, dtype[Any]]
+        # 形状（_AnyShape）
+        #     输入为 单个句子（如 [query]）：返回形状 (embedding_dim,)，即一维数组
+        #     输入为 多个句子：返回形状 (num_sentences, embedding_dim)，即二维数组
+        # 数据类型（dtype[Any]）
+        #     实际通常是 float32
+        #     使用 dtype[Any] 表示类型检查器不假定具体 dtype，保持通用性
+
+        # route: 5-1-1 参数引用， _model为sentence_transformer类
+        # embedding 形状为 (1, 512)，即 2D
         embedding = self._model.encode(
             [query],  # encode需要列表输入
             batch_size=1,
@@ -331,8 +351,15 @@ class EmbeddingService:
         )
         
         # 返回单个向量（List[float]格式）
+        # embedding[0] 得到形状 (512,) 的一维向量, 再转为 List[float] 供后续使用
+        # np.asarray() 会把输入转成 NumPy 数组，并可以指定 dtype。
+        # 为什么要用 np.asarray？
+        #     统一 dtype：encode 可能返回 float32 或 float64，用 dtype=np.float32 保证类型一致。
+        #     兼容性：如果 embedding[0] 不是 NumPy 数组（例如是 PyTorch tensor），np.asarray 会先转成 NumPy 数组，再调用 .tolist() 才不会出错。
+        #     内存：float32 比 float64 更省内存，对向量检索足够用。
         return np.asarray(embedding[0], dtype=np.float32).tolist()
     
+    # route: 3-1-1-2 将记忆内容进行批量向量化（供 write_memory_events、update_rag_vector_store 入库时调用；_model.encode 批处理，归一化后转 List）
     def embed_batch(self, queries: List[str], batch_size: int = 32) -> List[List[float]]:
         """
         批量向量化（性能优化）
@@ -356,7 +383,7 @@ class EmbeddingService:
         
         return np.asarray(embeddings, dtype=np.float32).tolist()
 
-
+# route: 5 将单个查询字符串向量化（模块级便捷函数，供外部如 RAG_query 调用）
 def embed_chunk(query: str) -> List[float]:
     """
     将单个查询字符串向量化（模块级便捷函数，供外部如 RAG_query 调用）。
@@ -367,6 +394,7 @@ def embed_chunk(query: str) -> List[float]:
     返回:
         List[float]: 向量表示（已归一化，适合余弦相似度）
     """
+    # route: 5-1 
     return EmbeddingService.get_instance().embed_chunk(query)
 
 
@@ -453,7 +481,7 @@ def write_memory_events(
     res = svc.upsert_records(records, embeddings=embeddings)
     return {"records": len(records), **res}
 
-
+# route: 3-1-1 将总结后的对话内容存入RAG向量库(不存储ReAct的思考过程)
 def update_rag_vector_store(
     action: str,
     concluded_content: str,
@@ -480,6 +508,7 @@ def update_rag_vector_store(
         raise ValueError("concluded_content cannot be empty")
 
     svc = SQLiteVectorStoreService(VectorStoreConfig(persist_dir=persist_dir))
+    # route: 3-1-1-1
     embed_service = EmbeddingService.get_instance(embed_model)
 
     if action == "Add":
@@ -488,6 +517,7 @@ def update_rag_vector_store(
         if conversation_id is None or turn_id is None or speaker is None or timestamp is None:
             raise ValueError("Add requires conversation_id, turn_id, speaker, timestamp")
 
+        # record：将 concluded_content 转为 ChunkRecord（含上下文前缀、metadata、chunk_id），供后续入库
         record = _build_summary_record(
             concluded_content,
             conversation_id=conversation_id,
@@ -497,8 +527,12 @@ def update_rag_vector_store(
             chunk_version=1,
             source=source or "summary",
         )
+        # route: 3-1-1-2
         embeddings = embed_service.embed_batch([record.text], batch_size=1)
+        # route: 3-1-1-3
         res = svc.upsert_records([record], embeddings=embeddings)
+
+
         if res.get("errors"):
             result.errors.extend([str(e) for e in res.get("errors", [])])
         else:
@@ -511,6 +545,7 @@ def update_rag_vector_store(
     if correct_behavior not in {"overwrite", "replace"}:
         raise ValueError("correct_behavior must be 'overwrite' or 'replace'")
 
+    # route: 3-1-1-4
     existing = svc.fetch_records_by_chunk_ids(chunk_ids)
     existing_map = {r.chunk_id: r for r in existing}
 
@@ -576,11 +611,14 @@ def update_rag_vector_store(
             new_records.append(ChunkRecord(chunk_id=new_chunk_id, text=text, metadata=new_meta))
 
     if delete_ids:
+        # route: 3-1-1-5
         svc.logical_delete_by_chunk_ids(delete_ids)
         result.deleted_ids.extend(delete_ids)
 
     if updated_records:
+        # route: 3-1-1-2
         embeddings = embed_service.embed_batch([r.text for r in updated_records])
+        # route: 3-1-1-3
         res = svc.upsert_records(updated_records, embeddings=embeddings)
         if res.get("errors"):
             result.errors.extend([str(e) for e in res.get("errors", [])])
@@ -588,7 +626,9 @@ def update_rag_vector_store(
             result.updated_ids.extend([r.chunk_id for r in updated_records])
 
     if new_records:
+        # route: 3-1-1-2
         embeddings = embed_service.embed_batch([r.text for r in new_records])
+        # route: 3-1-1-3
         res = svc.upsert_records(new_records, embeddings=embeddings)
         if res.get("errors"):
             result.errors.extend([str(e) for e in res.get("errors", [])])
