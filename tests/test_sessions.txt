@@ -1,0 +1,92 @@
+离线运行真实图、SqliteSaver、SQL 和向量库。模型接口只返回预先写好的消息和事实。
+
+>>> import json, sqlite3
+>>> from contextlib import closing
+>>> from unittest.mock import Mock, patch
+>>> import numpy as np
+>>> import pytest
+>>> from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+>>> from langgraph.checkpoint.sqlite import SqliteSaver
+>>> from app.client.sql import JCardFact, SQLClient
+>>> from app.client.vector import VectorClient
+>>> from app.service.agent import AgentService
+>>> from app.service.graph.compile import compile_memory_agent_graph
+>>> from app.service.graph.tools import build_memory_tools
+>>> from app.service.session_memory_compactor import ArchivedFact, FactArchive, SessionMemoryCompactor
+>>> directory = getfixture("tmp_path")
+>>> sql = SQLClient(f"sqlite:///{(directory / 'cards.db').as_posix()}")
+>>> vector = VectorClient(directory)
+>>> vector._embedder = Mock()
+>>> vector._embedder.encode.return_value = np.array([[1., 0.]], dtype=np.float32)
+>>> vector._reranker = Mock()
+>>> vector._reranker.predict.return_value = [1., 0., 0., 0.]
+>>> tools = build_memory_tools(sql, vector)
+>>> assert [tool.name for tool in tools] == ["GetRAGHistory", "UpdateRAG", "UpdateJcards"]
+>>> assert all("runtime" not in tool.tool_call_schema.model_json_schema()["properties"] for tool in tools)
+>>> llm = Mock()
+>>> tool_model = llm.bind_tools.return_value
+>>> extractor = llm.with_structured_output.return_value
+>>> extractor.invoke.return_value = FactArchive(facts=[ArchivedFact(source_turn=1, card=JCardFact(title="旅行", body="东京"))])
+>>> tool_model.invoke.side_effect = [
+...     AIMessage(content="", tool_calls=[{"id":"write1","name":"UpdateJcards","args":{"action":"Add","card":{"title":"护照","body":"二月到期"}}}]),
+...     AIMessage(content="第一轮答复"),
+...     AIMessage(content="第二轮答复"),
+...     AIMessage(content="第三轮答复"),
+...     AIMessage(content="第四轮答复"),
+...     AIMessage(content="", tool_calls=[{"id":"read5","name":"GetRAGHistory","args":{"query":"行程"}}]),
+...     AIMessage(content="第五轮答复"),
+... ]
+>>> checkpoint_path = str(directory / "checkpoints.db")
+>>> config = {"configurable": {"thread_id": "trip"}}
+>>> with SqliteSaver.from_conn_string(checkpoint_path) as saver:
+...     graph = compile_memory_agent_graph(llm, tools, read_jcards=sql.jcards_as_prompt_text, max_steps=5, checkpointer=saver)
+...     compactor = SessionMemoryCompactor(llm, sql, vector)
+...     service = AgentService(graph, compactor)
+...     assert service.invoke("东京\n第一轮的问题", "trip") == "第一轮答复"
+...     assert "二月到期" in tool_model.invoke.call_args.args[0][0].text
+...     for number in ("二","三","四"):
+...         assert service.invoke(f"第{number}问", "trip") == f"第{number}轮答复"
+...     assert not extractor.invoke.called
+...     with patch.object(sql, "apply_jcard_ops", side_effect=RuntimeError("SQL 暂时不可用")):
+...         with pytest.raises(RuntimeError, match="SQL"):
+...             service.invoke("最后一问", "trip")
+...     before_retry = graph.get_state(config).values
+...     assert len([message for message in before_retry["messages"] if isinstance(message, HumanMessage)]) == 5
+...     assert before_retry["pending_facts"] and extractor.invoke.call_count == 1
+...     assert service.invoke("最后一问", "trip") == "第五轮答复"
+...     after_retry = graph.get_state(config).values
+...     assert [(message.type, message.text) for message in after_retry["messages"]] == [("human","最后一问"), ("ai","第五轮答复")]
+...     assert extractor.invoke.call_count == 1 and tool_model.invoke.call_count == 7
+...     assert after_retry["pending_facts"] is None and after_retry["step_count"] == 2
+...     assert len(sql.jcards_as_prompt_text().splitlines()) == 2
+>>> with closing(sqlite3.connect(directory / "vector_store.sqlite3")) as connection:
+...     chunks = connection.execute("SELECT text, turn_start FROM chunks WHERE deleted=0 ORDER BY turn_start").fetchall()
+...     assert [turn for _, turn in chunks] == [1,2,3,4]
+...     assert "用户：东京\n第一轮的问题\n助手：第一轮答复" in chunks[0][0]
+...     assert all("ToolMessage" not in text and "第五轮答复" not in text for text, _ in chunks)
+
+重启后，同一会话从最近一轮继续，另一会话看不到其短期消息，但能查到长期证据。
+
+>>> tool_model.invoke.side_effect = [
+...     AIMessage(content="继续答复"),
+...     AIMessage(content="", tool_calls=[{"id":"read","name":"GetRAGHistory","args":{"query":"东京"}}]),
+...     AIMessage(content="跨会话答复"),
+...     AIMessage(content="第七答"), AIMessage(content="第八答"), AIMessage(content="第九答"),
+... ]
+>>> extractor.invoke.return_value = FactArchive(facts=[])
+>>> with SqliteSaver.from_conn_string(checkpoint_path) as saver:
+...     graph = compile_memory_agent_graph(llm, tools, read_jcards=sql.jcards_as_prompt_text, max_steps=5, checkpointer=saver)
+...     service = AgentService(graph, SessionMemoryCompactor(llm, sql, vector))
+...     assert service.invoke("继续", "trip") == "继续答复"
+...     inputs = tool_model.invoke.call_args.args[0]
+...     assert [message.text for message in inputs[1:]] == ["最后一问", "第五轮答复", "继续"]
+...     assert graph.get_state(config).values["step_count"] == 1
+...     assert service.invoke("上个会话说过什么？", "other") == "跨会话答复"
+...     inputs = tool_model.invoke.call_args.args[0]
+...     assert [message.text for message in inputs if isinstance(message, HumanMessage)] == ["上个会话说过什么？"]
+...     assert any(isinstance(message, ToolMessage) and "chunk_id=" in message.text for message in inputs)
+...     for number in ("七","八","九"):
+...         assert service.invoke(f"第{number}问", "trip") == f"第{number}答"
+...     assert [message.text for message in graph.get_state(config).values["messages"]] == ["第九问","第九答"]
+...     assert extractor.invoke.call_count == 2
+>>> sql.engine.dispose()

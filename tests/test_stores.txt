@@ -1,0 +1,66 @@
+离线存储契约：跨会话可见；更正、软删除和操作重放不复活旧版本。
+
+>>> import json, sqlite3
+>>> from contextlib import closing
+>>> from unittest.mock import Mock
+>>> import numpy as np
+>>> import pytest
+>>> from app.client.sql import JCardFact, SQLClient
+>>> from app.client.vector import VectorClient
+>>> directory = getfixture("tmp_path")
+>>> legacy_file = directory / "legacy.json"
+>>> original = {"card_id": "original", "fact_key": "护照", "value": {"期限": "2027-01-15"}, "content": "旧护照", "source_ref": {"conversation_id": "old", "turn_id": 1}, "status": "active"}
+>>> _ = legacy_file.write_text(json.dumps({"cards": [original]}, ensure_ascii=False), encoding="utf-8")
+>>> sql_url = f"sqlite:///{(directory / 'cards.db').as_posix()}"
+>>> sql = SQLClient(sql_url, legacy_jcards=legacy_file)
+>>> assert "2027-01-15" in sql.jcards_as_prompt_text()
+>>> new_fact = JCardFact(title="护照", body="新护照 2030 年到期")
+>>> with pytest.raises(ValueError):
+...     sql.apply_jcard_ops("Correct", thread_id="current", source_id="bad", card=new_fact, card_ids=["original", "missing"])
+>>> assert json.loads(sql.jcards_as_prompt_text())["card_id"] == "original"
+>>> new_ids = sql.apply_jcard_ops("Correct", thread_id="current", source_id="revision", card=new_fact, card_ids=["original"])
+>>> assert json.loads(sql.jcards_as_prompt_text())["card_id"] == new_ids[0]
+>>> assert sql.apply_jcard_ops("Delete", thread_id="other", source_id="delete", card_ids=new_ids) == new_ids
+>>> assert sql.apply_jcard_ops("Correct", thread_id="current", source_id="revision", card=new_fact, card_ids=["original"]) == new_ids
+>>> sql.engine.dispose()
+>>> reopened = SQLClient(sql_url, legacy_jcards=legacy_file)
+>>> assert reopened.jcards_as_prompt_text() == ""
+>>> reopened.engine.dispose()
+
+打开旧版向量库，读原始 BLOB；从检索结果取 ID 执行替换、覆盖和重放。
+
+>>> vector = VectorClient(directory)
+>>> assert vector.search("护照") == ""
+>>> vector._embedder = Mock()
+>>> vector._embedder.encode.return_value = np.array([[1., 0.]], dtype=np.float32)
+>>> vector._reranker = Mock()
+>>> vector._reranker.predict.return_value = [1.]
+>>> with closing(sqlite3.connect(directory / "vector_store.sqlite3")) as connection, connection:
+...     _ = connection.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,0)", ("legacy", "历史原文", np.array([1., 0.], dtype=np.float32).tobytes(), 2, '{"source":"summary"}', "old", 2, 2))
+>>> hit = vector.search("原文")
+>>> assert "chunk_id=legacy" in hit and "历史原文" in hit
+>>> correction = dict(content="用户：更正\n助手：收到", thread_id="new", source_id="edit", chunk_ids=["legacy"])
+>>> with pytest.raises(ValueError):
+...     vector.apply_rag_ops("Correct", **(correction | {"chunk_ids": ["legacy", "missing"]}))
+>>> vector._embedder.encode.side_effect = RuntimeError("offline write failure")
+>>> with pytest.raises(RuntimeError):
+...     vector.apply_rag_ops("Correct", **correction)
+>>> vector._embedder.encode.side_effect = None
+>>> assert "chunk_id=legacy" in vector.search("原文")
+>>> corrected_ids = vector.apply_rag_ops("Correct", **correction)
+>>> assert corrected_ids != ["legacy"] and "chunk_id=legacy" not in vector.search("更正")
+>>> assert "用户：更正\n助手：收到" in vector.search("更正")
+>>> overwrite = dict(content="最终原文", thread_id="new", source_id="last", chunk_ids=corrected_ids)
+>>> assert vector.apply_rag_ops("Correct", correct_behavior="overwrite", **overwrite) == corrected_ids
+>>> assert vector.apply_rag_ops("Correct", **correction) == corrected_ids
+>>> assert "最终原文" in vector.search("原文") and "用户：更正" not in vector.search("原文")
+
+六个候选只送五个给重排器，按重排分取前三，而不是仅返回余弦顺序。
+
+>>> for sequence in range(5):
+...     _ = vector.apply_rag_ops("Add", content=f"行程{sequence}", thread_id="trip", source_id=str(sequence))
+>>> vector._reranker.predict.return_value = [0., 1., 2., 3., 4.]
+>>> result = vector.search("行程")
+>>> candidates = vector._reranker.predict.call_args.args[0]
+>>> assert len(candidates) == 5 and result.count("[chunk_id=") == 3
+>>> assert [block.split("\n", 1)[1] for block in result.split("\n\n")] == [text for _, text in candidates[2:][::-1]]

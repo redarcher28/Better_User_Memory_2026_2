@@ -1,0 +1,78 @@
+离线 HTTP 契约：实际启动生命周期、SQLite 检查点、工具事件和分段文本均走正式代码。
+
+>>> import json
+>>> from unittest.mock import DEFAULT, Mock
+>>> import numpy as np
+>>> import pytest
+>>> from fastapi import FastAPI
+>>> from fastapi.testclient import TestClient
+>>> from langchain_core.language_models.fake_chat_models import FakeListChatModel
+>>> from langchain_core.messages import AIMessage
+>>> from langgraph.checkpoint.sqlite import SqliteSaver
+>>> from main import OverallService
+>>> from app.api.router import create_router
+>>> from app.client.sql import SQLClient
+>>> from app.client.vector import VectorClient
+>>> from app.core.settings import Settings
+>>> from app.service.agent import AgentService
+>>> from app.service.graph.compile import compile_memory_agent_graph
+>>> from app.service.graph.tools import build_memory_tools
+>>> from app.service.session_memory_compactor import FactArchive, SessionMemoryCompactor
+>>> directory = getfixture("tmp_path")
+>>> settings = Settings.from_args(["--sql-url", "sqlite://", "--vector-dir", str(directory), "--checkpoint-path", str(directory/"app.db"), "--turn-limit", "2"])
+>>> assembled = OverallService(settings)
+>>> assert not (directory / "vector_store.sqlite3").exists()
+>>> with TestClient(assembled.app) as http:
+...     assert http.get("/health").json() == {"status": "ok"}
+...     assert http.get("/chat").json() == http.get("/agent").json() == {"service_name":"memory-agent"}
+...     for body in [{"question":"hi"}, {"thread_id":" ", "question":"hi"}, {"thread_id":"id", "question":"\n"}]:
+...         assert http.post("/agent/invoke", json=body).status_code == 422
+...         assert http.post("/agent/stream", json=body).status_code == 422
+
+使用固定消息的模型替身，不调用 OpenAI 或嵌入模型。
+
+>>> sql = SQLClient("sqlite://")
+>>> vector = VectorClient(directory)
+>>> vector._embedder = Mock()
+>>> vector._embedder.encode.return_value = np.array([[1.,0.]], dtype=np.float32)
+>>> llm = Mock()
+>>> tool_model = Mock(wraps=FakeListChatModel(responses=["流式完成"]))
+>>> llm.bind_tools.return_value = tool_model
+>>> llm.with_structured_output.return_value.invoke.return_value = FactArchive(facts=[])
+>>> write_call = AIMessage(content="", tool_calls=[{"id":"call1", "name":"UpdateRAG", "args":{"action":"Add","content":"用于回忆的原文"}}])
+>>> tool_model.invoke.side_effect = [AIMessage(content="第一答"), write_call, DEFAULT]
+>>> with SqliteSaver.from_conn_string(str(directory/"http.db")) as saver:
+...     graph = compile_memory_agent_graph(llm, build_memory_tools(sql,vector), read_jcards=sql.jcards_as_prompt_text, max_steps=4, checkpointer=saver)
+...     agent = AgentService(graph, SessionMemoryCompactor(llm, sql, vector), turn_limit=2)
+...     app = FastAPI()
+...     app.include_router(create_router(agent))
+...     with TestClient(app) as http:
+...         assert http.post("/agent/invoke", json={"question":"第一问","thread_id":"http"}).json() == {"thread_id":"http","answer":"第一答"}
+...         with http.stream("POST", "/agent/stream", json={"question":"第二问","thread_id":"http"}) as response:
+...             assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+...             lines = list(response.iter_lines())
+...     names = [line.removeprefix("event: ") for line in lines if line.startswith("event: ")]
+...     payloads = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+...     frames = list(zip(names, payloads, strict=True))
+...     assert frames[-1] == ("answer", {"thread_id":"http", "answer":"流式完成"}) and names.count("answer") == 1
+...     tokens = [data["text"] for kind, data in frames if kind == "token"]
+...     assert len(tokens) > 1 and "".join(tokens) == "流式完成"
+...     progress = [data for kind, data in frames if kind == "event"]
+...     assert [event["phase"] for event in progress if event["kind"] == "tool" and event["name"] == "UpdateRAG"] == ["start","end"]
+...     assert [event["name"] for event in progress if event["kind"] == "node" and event["phase"] == "end"] == ["load_jcards","reason","tools","load_jcards","reason"]
+...     config = {"configurable": {"thread_id":"http"}}
+...     assert [message.text for message in graph.get_state(config).values["messages"]] == ["第二问","流式完成"]
+
+最后一个推理步不执行未完成的工具调用；中断后用同一问题重试不会多出一个用户轮次。
+
+>>> llm.invoke.side_effect = [RuntimeError("临时错误"), write_call, AIMessage(content="新问题答复")]
+>>> with SqliteSaver.from_conn_string(str(directory/"limit.db")) as saver:
+...     graph = compile_memory_agent_graph(llm, build_memory_tools(sql, vector), read_jcards=sql.jcards_as_prompt_text, max_steps=1, checkpointer=saver)
+...     agent = AgentService(graph, SessionMemoryCompactor(llm, sql, vector))
+...     with pytest.raises(RuntimeError, match="临时错误"):
+...         agent.invoke("同一问题", "limit")
+...     assert "上限" in agent.invoke("同一问题", "limit")
+...     messages = graph.get_state({"configurable":{"thread_id":"limit"}}).values["messages"]
+...     assert len(messages) == 2 and not messages[-1].tool_calls
+...     assert agent.invoke("另一问", "limit") == "新问题答复"
+>>> sql.engine.dispose()

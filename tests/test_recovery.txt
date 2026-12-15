@@ -1,0 +1,65 @@
+未完成的工具调用不能污染下个问题；同一线程并发请求不能互相覆盖。
+
+>>> from concurrent.futures import ThreadPoolExecutor
+>>> from unittest.mock import Mock, patch
+>>> import pytest
+>>> from langchain_core.messages import AIMessage, HumanMessage
+>>> from langgraph.checkpoint.sqlite import SqliteSaver
+>>> from app.client.sql import SQLClient
+>>> from app.client.vector import VectorClient
+>>> from app.service.agent import AgentService
+>>> from app.service.graph.compile import compile_memory_agent_graph
+>>> from app.service.graph.tools import build_memory_tools
+>>> from app.service.session_memory_compactor import SessionMemoryCompactor
+>>> directory = getfixture("tmp_path")
+>>> sql = SQLClient("sqlite://")
+>>> vector = VectorClient(directory)
+>>> llm = Mock()
+>>> tool_model = llm.bind_tools.return_value
+>>> failed_call = AIMessage(content="", tool_calls=[{"id":"failed","name":"UpdateRAG","args":{"action":"Add","content":"未完成的写入"}}])
+>>> tool_model.invoke.side_effect = [failed_call, AIMessage(content="新问题的答复"), *[AIMessage(content="收到") for _ in range(4)]]
+>>> with SqliteSaver.from_conn_string(str(directory/"recovery.db")) as saver:
+...     graph = compile_memory_agent_graph(llm, build_memory_tools(sql, vector), read_jcards=sql.jcards_as_prompt_text, max_steps=3, checkpointer=saver)
+...     agent = AgentService(graph, SessionMemoryCompactor(llm, sql, vector))
+...     config = {"configurable": {"thread_id": "interrupted"}}
+...     with patch.object(vector, "apply_rag_ops", side_effect=RuntimeError("工具中断")):
+...         with pytest.raises(RuntimeError, match="工具中断"):
+...             agent.invoke("旧问题", "interrupted")
+...     assert graph.get_state(config).next == ("tools",)
+...     assert agent.invoke("换个问题", "interrupted") == "新问题的答复"
+...     assert [message.text for message in tool_model.invoke.call_args.args[0][1:]] == ["换个问题"]
+...     assert [message.type for message in graph.get_state(config).values["messages"]] == ["human", "ai"]
+...     with ThreadPoolExecutor(max_workers=4) as workers:
+...         replies = list(workers.map(agent.invoke, ["甲","乙","丙","丁"], ["shared","shared","shared","independent"]))
+...     assert replies == ["收到"] * 4
+...     history = graph.get_state({"configurable": {"thread_id":"shared"}}).values["messages"]
+...     assert [message.type for message in history] == ["human","ai"] * 3
+...     assert {message.text for message in history if isinstance(message, HumanMessage)} == {"甲","乙","丙"}
+...     assert [message.additional_kwargs["turn_id"] for message in history[::2]] == [1,2,3]
+...     assert graph.get_state({"configurable":{"thread_id":"independent"}}).values["question"] == "丁"
+
+跨会话更正可能使抽取时引用的卡片不再有效。无效更正不得造成永久卡住，也不得重复回答。
+
+>>> import numpy as np
+>>> from app.client.sql import JCardFact
+>>> from app.service.session_memory_compactor import ArchivedFact, FactArchive
+>>> vector._embedder = Mock()
+>>> vector._embedder.encode.return_value = np.array([[1.,0.]], dtype=np.float32)
+>>> fact = JCardFact(title="到达日期", body="十五日")
+>>> extractor = llm.with_structured_output.return_value
+>>> extractor.invoke.side_effect = [
+...     FactArchive(facts=[ArchivedFact(source_turn=1, card=fact, replaces=["已失效的卡片"])]),
+...     FactArchive(facts=[ArchivedFact(source_turn=1, card=fact)]),
+... ]
+>>> tool_model.invoke.side_effect = [AIMessage(content="第一答"), AIMessage(content="第二答")]
+>>> with SqliteSaver.from_conn_string(str(directory/"stale-card.db")) as saver:
+...     graph = compile_memory_agent_graph(llm, build_memory_tools(sql, vector), read_jcards=sql.jcards_as_prompt_text, max_steps=3, checkpointer=saver)
+...     agent = AgentService(graph, SessionMemoryCompactor(llm, sql, vector), turn_limit=2)
+...     assert agent.invoke("十五日到达", "stale") == "第一答"
+...     with pytest.raises(ValueError):
+...         agent.invoke("第二问", "stale")
+...     state = graph.get_state({"configurable":{"thread_id":"stale"}}).values
+...     assert state["pending_facts"] is None and len(state["messages"]) == 4
+...     assert agent.invoke("第二问", "stale") == "第二答"
+...     assert extractor.invoke.call_count == 2 and "十五日" in sql.jcards_as_prompt_text()
+>>> sql.engine.dispose()
